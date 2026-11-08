@@ -4,8 +4,7 @@ Volume-map generation and file caching are independent of instance counts and
 poses. This module owns boundary resources, not rigid-body dynamics or rendering.
 """
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import math
 from numbers import Integral
 from pathlib import Path
@@ -18,15 +17,12 @@ wp.set_module_options({"enable_backward": False})
 
 # =============================================================================
 # 1. Default scene configuration
-# Configure asset paths, the static container and rigid counts. The volume-map
+# Configure asset paths and the static container. The volume-map
 # algorithm version determines cache validity.
 # =============================================================================
 
 ASSET_DIR = Path(__file__).resolve().parent / "Assets"
-# Default PBF scene. Rigid keys are filename stems; zero disables an asset.
 SDF_FILENAME = "stairs_scene.nvdb"
-DEFAULT_RIGID_COUNT = 1
-RIGID_COUNTS = {}
 VOLUME_MAP_ALGORITHM_VERSION = 1
 # Compile-time choice for all dynamic assets: "sphere" or "box".
 BOUNDARY_CULLING = "box"
@@ -37,15 +33,6 @@ BOUNDARY_CULLING = "box"
 # Describe scene selection, loading options, shared Volumes and instance
 # relationships without loading resources or solving dynamics.
 # =============================================================================
-
-@dataclass(frozen=True)
-class BoundaryScene:
-    """Static filenames and per-asset instance counts under Assets/rigid."""
-
-    static_assets: tuple[str, ...] = ()
-    default_rigid_count: int = 1
-    rigid_counts: Mapping[str, int] = field(default_factory=dict)
-
 
 @dataclass(frozen=True)
 class BoundaryLoadOptions:
@@ -340,9 +327,8 @@ class BoundarySystem:
 
 
 # =============================================================================
-# 5. Input validation, path resolution and asset discovery
-# Validate loading and quadrature inputs, resolve static paths and rigid
-# OBJ/NVDB pairs, and determine instance counts before loading.
+# 5. Input validation and path resolution
+# Validate loading and quadrature inputs and explicit OBJ/NVDB pairs.
 # =============================================================================
 
 def _check_volume_options(support_radius, quadrature_points):
@@ -365,58 +351,21 @@ def resolve_scene_path(filename):
     return resolve_sdf_path(filename).with_suffix(".obj")
 
 
-@dataclass(frozen=True)
-class _BoundaryRequest:
-    path: Path
-    mesh_path: Path
-    count: int
-    dynamic: bool
-
-
-def _instance_count(value, label):
-    if isinstance(value, bool) or not isinstance(value, Integral) or value < 0:
-        raise ValueError(f"{label} must be a nonnegative integer")
-    return int(value)
-
-
-def _resolve_boundary_requests(scene):
-    """Preflight discovery/counts before loading or rewriting any NVDB cache."""
-    default = _instance_count(scene.default_rigid_count, "default_rigid_count")
-    if not isinstance(scene.rigid_counts, Mapping) or any(not isinstance(k, str) for k in scene.rigid_counts):
-        raise ValueError("rigid_counts must map asset stems to nonnegative integers")
-    counts = {name: _instance_count(value, f"rigid_counts[{name!r}]")
-              for name, value in scene.rigid_counts.items()}
-    if isinstance(scene.static_assets, (str, Path)):
-        raise ValueError("static_assets must be a sequence of NVDB filenames")
-    requests = []
-    for filename in scene.static_assets:
-        path = resolve_sdf_path(filename)
-        if not path.is_file():
-            raise FileNotFoundError(f"Static SDF not found: {path}. "
-                                    "Prepare assets offline with Sim_Ready; see Sim_Ready/README.md.")
-        requests.append(_BoundaryRequest(path, path.with_suffix(".obj"), 1, False))
-    directory = Path(ASSET_DIR) / "rigid"
-    meshes = {}
-    if directory.exists():
-        if not directory.is_dir():
-            raise ValueError(f"Rigid asset directory is not a directory: {directory}")
-        for path in sorted(directory.iterdir(), key=lambda p: p.name):
-            if path.is_file() and path.suffix.lower() == ".obj":
-                meshes[path.stem] = path
-    unknown = counts.keys() - meshes.keys()
-    if unknown:
-        raise ValueError(f"Unknown rigid assets in rigid_counts: {sorted(unknown)}")
-    for name, mesh in meshes.items():
-        count = counts.get(name, default)
-        if count == 0:
-            continue
-        path = mesh.with_suffix(".nvdb").resolve()
-        if not path.is_file():
-            raise FileNotFoundError(f"Missing paired NVDB for rigid mesh {mesh}: {path}")
-        requests.append(_BoundaryRequest(path, mesh.resolve(), count, True))
-    if sum(request.count for request in requests) > np.iinfo(np.int32).max:
+def _resolve_boundary_paths(static_asset, dynamic_assets):
+    """Check all selected attachments before loading or rewriting any VM cache."""
+    if isinstance(dynamic_assets, (str, Path)):
+        raise ValueError("dynamic_assets must be a sequence of NVDB paths")
+    paths = tuple(Path(path).expanduser().resolve() for path in (static_asset, *dynamic_assets))
+    if len(paths) > np.iinfo(np.int32).max:
         raise ValueError("Boundary instance count exceeds int32 indexing")
-    return requests
+    for path in dict.fromkeys(paths):
+        if path.suffix.lower() != ".nvdb":
+            raise ValueError(f"Boundary asset must be an NVDB path: {path}")
+        for attachment in (path, path.with_suffix(".obj")):
+            if not attachment.is_file():
+                raise FileNotFoundError(f"Missing boundary asset: {attachment}. "
+                                        "Prepare assets offline with Sim_Ready; see Sim_Ready/README.md.")
+    return paths
 
 
 # =============================================================================
@@ -668,47 +617,27 @@ def _load_boundary_volumes(path, support_radius, quadrature_points, selected):
 
 # =============================================================================
 # 8. Unified scene loading entry points
-# Load each asset once and build the instance table. The default PBF entry
-# accepts only the smoothing length and uses the current Warp device.
+# Load each selected asset once and preserve the explicit instance order.
 # =============================================================================
 
-def load_boundaries(scene: BoundaryScene, options: BoundaryLoadOptions) -> BoundarySystem:
-    """Load a scene once per asset, returning owned resources and device data.
+def load_boundaries(static_asset, dynamic_assets, options: BoundaryLoadOptions) -> BoundarySystem:
+    """Load one static boundary and an ordered sequence of dynamic instances.
 
-    Rigid OBJ/NVDB pairs are discovered only under Assets/rigid. A missing or
-    empty rigid directory is valid. Geometry is not loaded or baked here.
+    Repeated NVDB paths share one asset. An empty dynamic sequence loads only
+    the static boundary; no directory discovery or geometry baking is done.
     """
-    requests = _resolve_boundary_requests(scene)
+    paths = _resolve_boundary_paths(static_asset, dynamic_assets)
     _check_volume_options(options.support_radius, options.quadrature_points)
     device = wp.get_device(options.device)
     if not device.is_cuda:
         raise ValueError("Boundary Volume loading requires a CUDA device")
     assets, instances, asset_ids = [], [], {}
-    rigid_id = 0
-    for request in requests:
-        if request.path not in asset_ids:
+    for index, path in enumerate(paths):
+        if path not in asset_ids:
             sdf, volume_map = _load_boundary_volumes(
-                request.path, options.support_radius, options.quadrature_points, device,
+                path, options.support_radius, options.quadrature_points, device,
             )
-            asset_ids[request.path] = len(assets)
-            assets.append(BoundaryAsset(request.path, request.mesh_path, sdf, volume_map))
-        asset_id = asset_ids[request.path]
-        for _ in range(request.count):
-            instances.append(BoundaryInstance(asset_id, rigid_id if request.dynamic else -1))
-            if request.dynamic:
-                rigid_id += 1
+            asset_ids[path] = len(assets)
+            assets.append(BoundaryAsset(path, path.with_suffix(".obj"), sdf, volume_map))
+        instances.append(BoundaryInstance(asset_ids[path], index - 1))
     return BoundarySystem(assets, instances, device)
-
-
-def load_default_boundaries(support_radius: float) -> BoundarySystem:
-    """Load the configured PBF scene on the current Warp device.
-
-    Asset selection and loading defaults stay here; PBF supplies only its
-    smoothing length. Use load_boundaries for an explicitly configured scene.
-    """
-    scene = BoundaryScene(
-        static_assets=(SDF_FILENAME,),
-        default_rigid_count=DEFAULT_RIGID_COUNT,
-        rigid_counts=RIGID_COUNTS,
-    )
-    return load_boundaries(scene, BoundaryLoadOptions(support_radius))

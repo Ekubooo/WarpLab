@@ -2,57 +2,65 @@
 
 import warp as wp
 from . import pbf_helper as fn
-from . import boundary_model
 
 
 class Simulation:
-    def __init__(self, stage_path=None, verbose=False, config=None, scene="static", feedback=True):
-        from .PBF import PBF
+    def __init__(self, stage_path=None, verbose=False, config=None, scene="static", feedback=True, *, rigids=None):
+        from .scene import resolve_rigids
 
         self.config = config if config is not None else fn.PBFConfig()
         self.verbose = verbose
-        self.sim_time = 0.0
         self.scene = scene
+        self.rigids = resolve_rigids(scene, rigids)
         fn.init_scene_parameters(self)
-        if scene == "static":
-            self.BoundarySys = boundary_model.load_boundaries(
-                boundary_model.BoundaryScene(static_assets=(boundary_model.SDF_FILENAME,), default_rigid_count=0),
-                boundary_model.BoundaryLoadOptions(self.smoothing_length, device=wp.get_device()),
-            )
-            self.model = fn.init_model(self)
-        elif scene == "stairs-rigids":
-            import newton
-            from .scene import load_rigid_assets, add_rigid_scene, load_rigid_boundaries
-            assets = load_rigid_assets()
-            builder = newton.ModelBuilder(up_axis=newton.Axis.Y)
-            bodies = add_rigid_scene(builder, assets)
-            self.model = fn.init_model(self, builder=builder)
-            self.BoundarySys = load_rigid_boundaries(assets, self.smoothing_length, self.model.device)
+        self._init_scene()
+        self._init_solver(feedback)
+        self._init_state()
+
+        self.renderer = None
+        if stage_path:
+            from .renderers.usd import PBFUsdRenderer
+            self.set_renderer(PBFUsdRenderer(stage_path))
+
+    def _init_scene(self):
+        """Assemble the model and load one static boundary plus selected rigids."""
+        import newton
+        from .scene import load_rigid_assets, add_rigid_scene, load_rigid_boundaries
+
+        assets = load_rigid_assets(rigids=self.rigids)
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Y)
+        bodies = add_rigid_scene(builder, assets, rigids=self.rigids)
+        self.model = fn.init_model(self, builder=builder)
+        self.BoundarySys = load_rigid_boundaries(
+            assets, self.smoothing_length, self.model.device, rigids=self.rigids)
+        if bodies:
             self.BoundarySys.bind_bodies(self.model, bodies)
-        else:
-            raise ValueError(f"Unknown PBF scene: {scene}")
         self.is_coupled = self.BoundarySys.rigid_count > 0
+
+    def _init_solver(self, feedback):
+        """Choose physics by the loaded instance count, not the preset name."""
+        from .PBF import PBF
+
         if self.is_coupled:
             from .coupling import SolverPBFMuJoCo
             self.solver = SolverPBFMuJoCo(self.model, config=self.config,
-                boundaries=self.BoundarySys, verbose=verbose, feedback=feedback)
+                boundaries=self.BoundarySys, verbose=self.verbose, feedback=feedback)
             self.fluid_solver = self.solver.fluid
         else:
             self.solver = self.fluid_solver = PBF(self.model, config=self.config,
-                boundaries=self.BoundarySys, verbose=verbose)
+                boundaries=self.BoundarySys, verbose=self.verbose)
+
+    def _init_state(self):
+        """Initialize particles after solver constants, then create stable States."""
         fn.init_particle_state(self)
         self.states = (self.model.state(), self.model.state())
         self.control = self.model.control() if self.is_coupled else None
         self._state_index = 0
         self._initial_predict = (self.fluid_solver.pre_Pos, self.fluid_solver.temp_pPos)
         self.step_graphs = None
+        self.sim_time = 0.0
         if self.is_coupled:
             self.BoundarySys.sync_body_poses(self.state)
-
-        self.renderer = None
-        if stage_path:
-            from .renderers.usd import PBFUsdRenderer
-            self.set_renderer(PBFUsdRenderer(stage_path))
 
     @property
     def state(self):
@@ -119,6 +127,7 @@ class Simulation:
     def capture_graph(self):
         """Capture State and prediction-buffer parities without advancing physics."""
         from . import PBF as kernels
+        from . import boundary_model
 
         solver = self.fluid_solver
         index = self._state_index
@@ -189,8 +198,8 @@ class Simulation:
             renderer.close()
 
 
-def create_pbf_simulation(verbose=False, config=None, scene="static"):
-    return Simulation(verbose=verbose, config=config, scene=scene)
+def create_pbf_simulation(verbose=False, config=None, scene="static", *, rigids=None):
+    return Simulation(verbose=verbose, config=config, scene=scene, rigids=rigids)
 
 
 def reverse_gravity(sim):

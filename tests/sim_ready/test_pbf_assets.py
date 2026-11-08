@@ -120,9 +120,9 @@ sim.close()
 from pathlib import Path
 import sys
 from unittest.mock import patch
-from PBF import boundary_model
+from PBF import scene
 from tests.pbf.reference import independent_pair, verify_pair
-with patch.object(boundary_model, 'ASSET_DIR', Path(sys.argv[1])):
+with patch.object(scene, 'ASSET_DIR', Path(sys.argv[1])):
     with independent_pair() as (reference, simulation):
         result = verify_pair(reference, simulation, steps=30)
         assert result['bitwise_equal']

@@ -1,4 +1,4 @@
-"""Published stairs geometry and three explicitly assembled free rigid bodies."""
+"""Published stairs geometry and an explicit list of free rigid instances."""
 
 from dataclasses import dataclass
 import json
@@ -37,14 +37,27 @@ class StairsAssets:
     bunny_hulls: tuple
 
 
-def load_rigid_assets(asset_dir=None):
-    """Read the published set once; geometry production stays offline."""
+def resolve_rigids(scene, rigids=None):
+    """Resolve a preset once; an explicit empty sequence disables all rigids."""
+    if scene not in ("static", "stairs-rigids"):
+        raise ValueError(f"Unknown PBF scene: {scene}")
+    selected = tuple(rigids) if rigids is not None else (RIGIDS if scene == "stairs-rigids" else ())
+    for instance in selected:
+        if instance.asset not in ("box", "sphere"):
+            raise ValueError(f"Unsupported rigid asset: {instance.asset}")
+    return selected
+
+
+def load_rigid_assets(asset_dir=None, *, rigids=RIGIDS):
+    """Check selected attachments and read collision data only when needed."""
+    rigids = resolve_rigids("stairs-rigids", rigids)
     root = ASSET_DIR if asset_dir is None else Path(asset_dir)
-    recipes = (
-        ("boundary/stairs_scene", dict(kind="stairs", version=1)),
-        ("rigid/stairs_box", dict(kind="box", size=[BOX_SIZE] * 3)),
-        ("rigid/stairs_sphere", dict(kind="sphere", radius=SPHERE_RADIUS, subdivisions=SPHERE_SUBDIVISIONS)),
-    )
+    if not rigids:
+        return StairsAssets(root, np.empty((0, 2, 3), dtype=np.float32), ())
+    geometry = dict(box=dict(kind="box", size=[BOX_SIZE] * 3),
+                    sphere=dict(kind="sphere", radius=SPHERE_RADIUS, subdivisions=SPHERE_SUBDIVISIONS))
+    recipes = [("boundary/stairs_scene", dict(kind="stairs", version=1))]
+    recipes.extend((f"rigid/stairs_{kind}", geometry[kind]) for kind in dict.fromkeys(r.asset for r in rigids))
     # Check the complete set before a volume-map cache can be updated.
     paths = [root / (name + suffix) for name, _ in recipes for suffix in (".obj", ".nvdb", ".json")]
     collision_path = root / "boundary/stairs_scene.collision.npz"
@@ -69,8 +82,11 @@ def load_rigid_assets(asset_dir=None):
     return StairsAssets(root, boxes, hulls)
 
 
-def add_rigid_scene(builder, assets):
+def add_rigid_scene(builder, assets, *, rigids=RIGIDS):
     """Create world collision, then ordered bodies with shape-derived inertia."""
+    rigids = resolve_rigids("stairs-rigids", rigids)
+    if not rigids:
+        return []
     static_cfg = builder.ShapeConfig(density=0., mu=.5, restitution=0.)
     for i, (center, half) in enumerate(assets.static_boxes):
         builder.add_shape_box(-1, xform=wp.transform(center, wp.quat_identity()),
@@ -81,7 +97,7 @@ def add_rigid_scene(builder, assets):
         builder.add_shape_convex_hull(-1, mesh=mesh, cfg=static_cfg, label=f"static_bunny_{i}")
 
     body_ids = []
-    for instance in RIGIDS:
+    for instance in rigids:
         body = builder.add_body(xform=wp.transform(instance.center, wp.quat_identity()), label=instance.name)
         cfg = builder.ShapeConfig(density=instance.density, mu=.5, restitution=0.)
         if instance.asset == "box":
@@ -93,18 +109,14 @@ def add_rigid_scene(builder, assets):
     return body_ids
 
 
-def load_rigid_boundaries(assets, support_radius, device):
-    """Load each volume once; two boxes share one asset but distinct instances."""
-    loaded = []
-    for name in ("boundary/stairs_scene", "rigid/stairs_box", "rigid/stairs_sphere"):
-        stem = assets.root / name
-        sdf, volume_map = boundary_model.load_boundary_volumes(
-            stem.with_suffix(".nvdb"), support_radius, device=device)
-        loaded.append(boundary_model.BoundaryAsset(stem.with_suffix(".nvdb"), stem.with_suffix(".obj"), sdf, volume_map))
-    instances = [boundary_model.BoundaryInstance(0)]
-    asset_ids = {"box": 1, "sphere": 2}
-    instances.extend(boundary_model.BoundaryInstance(asset_ids[body.asset], i) for i, body in enumerate(RIGIDS))
-    return boundary_model.BoundarySystem(loaded, instances, device)
+def load_rigid_boundaries(assets, support_radius, device, *, rigids=RIGIDS):
+    """Prepare the static path and ordered rigid paths for the shared loader."""
+    rigids = resolve_rigids("stairs-rigids", rigids)
+    return boundary_model.load_boundaries(
+        assets.root / "boundary/stairs_scene.nvdb",
+        [assets.root / f"rigid/stairs_{instance.asset}.nvdb" for instance in rigids],
+        boundary_model.BoundaryLoadOptions(support_radius, device=device),
+    )
 
 
 def load_render_meshes(boundaries):

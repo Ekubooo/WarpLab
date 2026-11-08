@@ -393,11 +393,18 @@ class PBF(SolverBase):
         with wp.ScopedDevice(model.device):
             fn.init_parameters(self)
             fn.init_device_buffers(self)
+            self._init_boundaries(boundaries)
 
+    def _init_boundaries(self, boundaries):
+        """Bind loaded volumes and solver-owned pressure feedback buffers."""
+        static_instances = [instance for instance in boundaries.instances if not instance.is_dynamic]
+        if len(static_instances) != 1:
+            raise ValueError("PBF requires exactly one static boundary instance")
+        static_asset = boundaries.assets[static_instances[0].asset_id]
         self.BoundarySys = boundaries
-        self.static_sdf = boundaries.assets[0].sdf
-        self.volume_map = boundaries.assets[0].volume_map
-        self.boundary_forces = wp.zeros(model.body_count, dtype=wp.spatial_vector, device=model.device)
+        self.static_sdf = static_asset.sdf
+        self.volume_map = static_asset.volume_map
+        self.boundary_forces = wp.zeros(self.model.body_count, dtype=wp.spatial_vector, device=self.model.device)
         self.boundary_data = boundary.BoundaryCouplingData()
         self.boundary_data.instances = boundaries.device_data
         self.boundary_data.forces = self.boundary_forces

@@ -19,6 +19,12 @@ python -m PBF.app --scene stairs-rigids --particle-radius 0.0125 --substeps 3 --
 python -m PBF.PBF --scene stairs-rigids --num-frames 30 --stage-path outputs/pbf-newton/stairs-rigids.usd
 ```
 
+Python 调用可通过 `Simulation(..., rigids=...)` 或 `create_pbf_simulation(..., rigids=...)`
+指定启动刚体列表：`None` 使用场景默认值，`()` 关闭刚体，其他序列按顺序创建实例。
+例如 `rigids=[RIGIDS[2], RIGIDS[0]]` 创建一个球和一个盒子（`RIGIDS` 来自 `PBF.scene`）。
+列表会转成 tuple；重复资产共享 SDF/VM，实例拥有各自的 body。目前仅支持 box/sphere，
+不支持运行时增删。静态容器和所选动态资产统一通过 `boundary_model.load_boundaries()` 加载。
+
 This independent package starts from `demos/fluid/PBF`, retaining its major
 kernels and `Prologue → Solver → Epilogue` flow. It uses Newton 1.7.0 Model/State
 and SolverBase. The optional stairs-rigids scene uses MuJoCo Warp 3.15.0 for
@@ -126,7 +132,8 @@ USD 入口 `python -m PBF.PBF` 不支持上面的粒子半径、子步数等 Ope
   and defaults are unchanged.
 - `boundary_model.py`: SDF/VM loading and caching, shared asset instances,
   body mapping, local transforms and GPU boundary/COM synchronization.
-- `scene.py`: explicit published stairs collision and three rigid instances.
+- `scene.py`: published stairs collision and the selected rigid instance list
+  (the coupled preset defaults to three instances).
   `coupling.py`: one PBF → pressure reaction → MuJoCo substep.
 
 ```text
@@ -136,8 +143,10 @@ app.main (OpenGL) / app.main_usd (USD)
   finally: Simulation.close
 
 Simulation initialization
-  load static boundary → allocate Model → initialize solver/grid constants
-  → original GPU particle initialization → create two States
+  resolve rigid list
+  → _init_scene: selected attachments → Model → unified SDF/VM loading → body mapping
+  → _init_solver: constants / work buffers → _init_boundaries
+  → _init_state: original GPU particle initialization → create two States
 
 Simulation.step
   repeat substeps:
