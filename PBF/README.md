@@ -284,36 +284,28 @@ python -B -m tests.pbf.benchmark_feedback --warmup 30 --trials 60
 python -B -m tests.pbf.benchmark_feedback --warmup 180 --trials 60
 ```
 
-MuJoCo defaults to GPU with native contacts, update interval 1 and sleeping disabled.
+MuJoCo Warp runs on GPU with native contacts, update interval 1 and sleeping disabled.
 Contact/constraint capacities are 2048/8192. Graph capture preserves the MuJoCo
 Python step counter; replay advances it. Full reset also restores backend history
 and FK. Particle fields and rigid/joint fields have separate solver ownership.
 
-To select native MuJoCo CPU, set `USE_MUJOCO_CPU = True` in `PBF/coupling.py`
-**before creating Simulation**. There is no backend CLI option; `False` retains
-the existing GPU path. Model, both States, particles and pressure accumulation
-remain on GPU. Newton transfers rigid state/control/wrenches to CPU and returns
-the integrated rigid state; it does not transfer the fluid particle arrays.
+The `--cuda-graph` option captures complete GPU frames for each State/prediction
+binding. Ordinary stepping and capture share `Simulation._advance_frame()`;
+`SolverPBFMuJoCo.step()` performs the full fluid/rigid exchange in one place.
+Replay restores the resulting buffer roles and advances the rigid step counter;
+time advances once per frame. Changing dt, substeps, gravity or feedback rebuilds
+the graphs. Reset restores both States, fluid scratch and GPU rigid history.
 
-The existing `--cuda-graph` option keeps its meaning: GPU mode captures a complete
-frame; CPU mode captures one fluid substep for each State/prediction binding,
-then performs CPU rigid integration outside capture, synchronizes boundaries,
-swaps State and repeats. Time advances once per frame. Omitting `--cuda-graph` uses
-ordinary stepping with either backend. Changing dt/gravity or feedback rebuilds
-the graphs as before; reset clears native CPU history as well as both States.
-
-CPU/GPU tests and full-frame wall-time comparison (test-only backend options):
+GPU lifecycle and display acceptance:
 
 ```powershell
-python -B -m tests.pbf.coupled_lifecycle_case --cpu --output outputs/pbf-newton/cpu-backend/lifecycle-cpu.json
-python -B -m tests.pbf.verify_viewer --cpu --scene stairs-rigids --headless --output outputs/pbf-newton/cpu-backend/viewer
-python -B -m tests.pbf.benchmark_backends --radius .0125 --warmup 180 --trials 60 --output outputs/pbf-newton/cpu-backend/performance-195k.json
-python -B -m tests.pbf.benchmark_backends --radius .0092 --warmup 180 --trials 60 --output outputs/pbf-newton/cpu-backend/performance-494k.json
+python -B -m tests.pbf.coupled_lifecycle_case --output outputs/pbf-newton/gpu-only/lifecycle.json
+python -B -m tests.pbf.verify_viewer --scene stairs-rigids --headless --output outputs/pbf-newton/gpu-only/viewer-coupled
 ```
 
-This initial CPU path uses Newton's existing bridge, including its temporary
-allocations and synchronous transfers. It is not assumed faster for few bodies;
-measure the complete coupled frame, not only native `mj_step`.
+Add `--eager` to the viewer test to check ordinary stepping; use `--scene static`
+to check the original fluid scene. The production solver has no backend selector.
+The `mujoco` dependency remains required for model construction.
 
 Assets under `Assets/rigid/stairs_box.*`, `stairs_sphere.*`, and
 `Assets/boundary/stairs_scene.*` are independently published by Sim_Ready.
@@ -345,47 +337,39 @@ python -B -m tests.pbf.verify_coupled --seconds 10
 python -B -m tests.pbf.verify_viewer --scene stairs-rigids --output outputs/pbf-newton/viewer-coupled
 ```
 
-### Current acceptance — 2026-11-06, RTX 5070 / WarpSim
+### Current acceptance — 2026-11-08, RTX 5070 / WarpSim
 
-- **17 tests passed**, including isolated pressure, rigid-contact and coupled
-  lifecycle processes. Static 30-substep motion/work arrays/neighbors remain
-  bitwise equal to the independent original demo; input arrays and bindings
-  remain unchanged. The original 1,411 initial overlaps are retained.
-- Twelve contact-state Graph combinations (1/2/3 substeps × State parity ×
-  prediction parity), gravity/slow motion and full reset passed. Capture leaves
-  148 GPU arrays unchanged, including nested MuJoCo contact and warmstart arrays.
-  Backend step count and time reset to zero. Dynamic comparison tolerances are
-  position 2e-5 m, velocity 2e-4, relative 2e-4; pressure wrench uses absolute
-  2e-3, relative 2e-4. Observed particle maxima were 2.41e-7 m and 7.16e-5 m/s.
-  Dynamic particle ordering may change near sorting boundaries, so tests use
-  bijective spatial matching; static regression never does.
-- Controlled tests verify body mapping, translated/rotated assets, local offsets,
-  eccentric COM, reaction impulse/torque, iteration accumulation, dt² scaling,
-  field ownership and preserved caller forces. With identical one-substep inputs,
-  feedback leaves the particle result identical and changes rigid velocity.
-- Free fall and box–box, sphere–box, stairs, wall and bunny contacts passed with
-  actual contact pairs and motion responses; capacities are checked every rigid
-  test substep, not inferred from a successful launch.
-- Full-scale coupled run: **1,500 frames / 10 simulated seconds**, finite sampled
-  particle/rigid states, no detected escape or capacity overflow. Peak contacts
-  **55**, constraints **32**, broadphase pairs **68**. Minimum sampled native
-  contact separation was **−0.01143 m**; this is compliant discrete contact, not
-  a zero-penetration guarantee. Peak sampled pressure force was **7395.15 N**.
-- Static paired CUDA events, 60 samples: original **1178.59 µs**, current
-  **1174.98 µs**, ratio **0.9969**, paired bootstrap 95% interval
-  **[0.9943, 1.0120]**. No regression beyond the 5% target. Full coupled-frame
-  median was **7.516 ms**, excluding the first 60 frames and CPU diagnostics.
-- Both real OpenGL scenes completed 150 frames with first-frame, G/Q/E/X/R/P,
-  paused reset and USD verification; coupled USD contains terrain and all three
-  bodies. Screenshots are in `viewer-static-final/` and `viewer-coupled/`.
-- **210 protected demo/archive files unchanged** against this change's snapshot.
-  The earlier snapshot had two already-changed demo VM caches before this task;
-  normalized SDF identity is unchanged. Formal static OBJ/NVDB were not replaced.
+- **22 PBF tests passed**. Static 195,525-particle motion, working arrays and
+  neighbors match the independently loaded original demo bitwise for 30 substeps.
+  Input arrays, public bindings and the original 1,411 initial overlaps are retained.
+- GPU lifecycle verification covers twelve real-contact Graph combinations
+  (1/2/3 substeps × two States × two prediction starts), capture without advancing
+  any of 148 saved GPU arrays, gravity, slow motion, feedback recapture and reset.
+  Contact and warmstart history are included. Existing tolerances are unchanged.
+- Pressure impulse/torque, caller forces, field ownership and controlled free-fall,
+  box–box, sphere–box, stairs, wall and bunny collision tests passed.
+- **1,500 coupled frames / 10 simulated seconds** completed with finite sampled
+  states, no detected escape or capacity overflow. Peak contacts/constraints/
+  broadphase pairs were **45/28/62**; minimum sampled contact distance was
+  **−0.01356 m**, within the existing acceptance bound.
+- Both scenes passed 150-frame real hidden OpenGL tests with ordinary stepping
+  and Graph: first-frame state, billboard, speed colors, G/Q/E/X/R/P, repeat/focus,
+  pause/reset and exit. Each run also verified ten USD render calls; coupled
+  output includes the terrain and all three bodies.
+- Paired static CUDA events (60 samples): original **1179.84 µs**, current
+  **1163.15 µs** per complete substep; ratio **0.9859**, paired bootstrap 95%
+  interval **[0.9887, 0.9991]**. No regression beyond the 5% target.
+  The continuous coupled-frame median was **6.092 ms**, excluding the first
+  60 frames and diagnostics outside the events. These are different workloads.
+- Fluid kernels, boundary algorithms, renderers, asset source/geometry/collision
+  data, demos and independent backend measurements were unchanged. Default-radius
+  tests refreshed VM caches in the three formal NVDBs; full-file hashes changed,
+  while normalized SDF identities still match published metadata. The prior VM
+  bytes were not restored. This is the existing runtime cache mechanism.
 
-Reports in `outputs/pbf-newton/`: `final-tests.log`, `asset-migration.json`,
-`rigid-collisions.json`, `pressure.json`, `coupled-lifecycle.json`,
-`coupled-trajectory.json`, `performance-coupled-static.json` and `integrity.json`.
-Run GPU timing scripts without other concurrent GPU tests or rendering.
+Current logs, JSON results, screenshots, USD and protection details are in
+`outputs/pbf-newton/gpu-only/`; see `REPORT.md`. Outputs are local ignored files;
+rerun the commands on another machine. Run GPU timing without concurrent tests.
 
 The tests require CUDA and the local published assets. Each numerical test
 process creates only one production solver instance. Test-only reference imports

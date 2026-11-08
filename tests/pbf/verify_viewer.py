@@ -20,12 +20,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--headless", action="store_true", help="Use a hidden real OpenGL context")
     parser.add_argument("--scene", choices=("static", "stairs-rigids"), default="static")
-    parser.add_argument("--cpu", action="store_true", help="Test the code-selected CPU backend")
     parser.add_argument("--eager", action="store_true", help="Run without Graph")
     parser.add_argument("--output", type=Path, default=Path("outputs/pbf-newton/viewer"))
     args = parser.parse_args()
-    from PBF import coupling
-    coupling.USE_MUJOCO_CPU = args.cpu
     args.output.mkdir(parents=True, exist_ok=True)
     simulation, initial = None, None
     create = app.create_pbf_simulation
@@ -131,7 +128,7 @@ def main():
     result = dict(particles=simulation.n, frames=150, first_frame_unadvanced=True,
                   scene=args.scene, bodies=simulation.model.body_count,
                   paused_reset=True, controls="G/Q/E/X/R/P", gl_errors=0,
-                  cpu=args.cpu, graph=not args.eager, repeat_and_focus=True, escape=True,
+                  graph=not args.eager, repeat_and_focus=True, escape=True,
                   usd_render_calls=10, usd_time_samples=samples)
     (args.output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print("PASS: billboard, first frame, controls, paused reset and USD", flush=True)

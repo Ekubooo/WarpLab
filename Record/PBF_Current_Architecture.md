@@ -1,6 +1,6 @@
 # PBF 当前架构与协作标准
 
-更新日期：2026-11-07。适用范围：根目录 `PBF/`、`Sim_Ready/` 及对应根目录测试。
+更新日期：2026-11-08。适用范围：根目录 `PBF/`、`Sim_Ready/` 及对应根目录测试。
 
 本文是供新对话、新 agent、新电脑和其他参与者使用的工程交接文档，不是 skill，也不承担自动执行或授权功能。只描述当前实现、设计约束和工作方法。执行具体任务时，以用户当次要求和实际代码为准；先读相关实现，再参考说明，不能用文档替代代码核对。
 
@@ -8,7 +8,7 @@
 
 ## 1. 项目定位与基本约定
 
-当前 PBF 是使用 NVIDIA Warp 编写的流体求解器，接入 Newton 的 Model、State 和 SolverBase，支持基于体积图的动态刚体压力双向弱耦合。刚体推进通过 Newton 的 SolverMuJoCo，默认使用 MuJoCo Warp GPU 后端。
+当前 PBF 是使用 NVIDIA Warp 编写的流体求解器，接入 Newton 的 Model、State 和 SolverBase，支持基于体积图的动态刚体压力双向弱耦合。刚体推进通过 Newton 的 SolverMuJoCo，使用 MuJoCo Warp GPU 后端。
 
 这里的“Newton 应用层”指管理 Newton 物理资源、调度与显示的应用运行层，不代表使用了 Newton Viewer 或 UI。当前显示为独立 OpenGL billboard 渲染，也支持 USD 输出；没有接入 MimicKit。
 
@@ -174,11 +174,10 @@ Simulation.step()
       每个子步：
         输入 State.clear_forces()（耦合场景）
         SolverPBFMuJoCo.step(in, out, control, contacts, dt)
-          → step_fluid()
-              同步输入刚体位姿到边界
-              清本子步 boundary_forces
-              PBF.step：写输出粒子，跨压力迭代累计反力
-              将反力加到输入 body_f
+          → 同步输入刚体位姿到边界
+          → 清本子步 boundary_forces
+          → PBF.step：写输出粒子，跨压力迭代累计反力
+          → 将反力加到输入 body_f
           → SolverMuJoCo.step：写输出刚体／关节
           → 同步输出边界位姿
         交换 State 角色
@@ -254,17 +253,14 @@ F_ib  = -mass_i × Δx_ib / dt²
 
 Simulation 按“输入 State 起点 × 预测缓冲起点”记录对应 Graph，并保存执行后的绑定状态。捕获期间 Python 会执行调度代码，捕获结束必须恢复这些引用及 MuJoCo 的 Python 步数；回放后再更新引用与计数。不能把“Graph 不自动执行 Python 交换”理解为“程序不能使用双缓冲”。
 
-- GPU 后端：捕获完整耦合帧，帧后交换结果由 Simulation 管理。
-- CPU 后端：捕获单个流体子步，CPU 刚体桥接与推进在 Graph 外执行，然后同步边界、交换 State，再进行下一子步。
+- MuJoCo Warp GPU：捕获完整耦合帧，帧后交换结果由 Simulation 管理。普通推进与捕获都调用 `_advance_frame()`，回放统一执行完整帧。
 - 重力、dt、子步数和反馈设置参与 Graph 失效判断。前端调用 `graph_needs_recapture()` 等接口，不读取子 solver 私有版本字段。
 - 捕获不得推进当前运动状态、模拟时间或 MuJoCo 历史；对比 Graph 时还需恢复 warmstart 等内部历史。
 - reset 恢复两份 State、工作缓冲、预测起点、时间、重力、帧长、刚体内部历史和反力，执行 FK 并同步边界。
 
-刚体后端选择位于 `coupling.py` 的 `USE_MUJOCO_CPU`，在创建 solver 前确定；默认 `False`。没有后端 CLI，也不是任意刚体 solver 即插即用的注册机制。
+`coupling.py` 创建 `SolverMuJoCo` 时明确设置 `use_mujoco_cpu=False`，正式版本只支持 GPU 刚体路径，没有后端选择开关。保留 `mujoco` 依赖，Newton 仍需要它完成模型构建。
 
 当前 MuJoCo 设置为原生碰撞、每步同步、禁用 sleeping，GPU 容量 `nconmax=2048`、`njmax=8192`。流体粒子不作为 MuJoCo 碰撞对象。
-
-CPU 路径只交换刚体相关状态、控制和力；流体粒子仍留在 GPU。完整帧还包含桥接、同步、临时分配与传输成本，不能用“少量刚体的 CPU 求解更快”直接推出耦合程序更快。当前测量中默认规模 GPU／CPU 加流体 Graph 约为 5.819／6.438 ms，约 49.4 万粒子为 11.907／12.967 ms；这些是同一状态、同步墙钟成对测量，不是通用后端性能承诺。
 
 ## 7. 渲染、CLI 与交互归属
 
@@ -456,7 +452,9 @@ python -B -m tests.sim_ready.verify_build --rebuild
 
 它们涉及昂贵的离线生成，先读脚本的输出路径和行为，不作为每次小修改的固定前置。
 
-当前验收记录位于 `outputs/pbf-newton/asset-layout/acceptance/`：23 项 PBF 测试和 15 项资产测试通过；195,525 粒子、3 刚体运行 1,500 帧／10 模拟秒，无非有限状态、逃逸或容量溢出；两个场景均通过 OGL 与 USD 验证。此记录是明确配置下的验证，不是任意资产／规模保证。本地 `outputs` 被忽略，新电脑应重跑，而不是假定报告存在。
+当前 GPU 架构验收记录位于 `outputs/pbf-newton/gpu-only/`：22 项 PBF 测试通过，另行验证反馈切换后的 Graph 重捕获；195,525 粒子、3 刚体运行 1,500 帧／10 模拟秒，无检测到的非有限状态、逃逸或容量溢出；两个场景的普通推进／Graph 共四组真实 OGL 与 USD 验证通过。静态成对计时为原版 1179.84 µs、本版 1163.15 µs／完整子步，没有超过 5% 的回退。本轮未重跑整套资产生产测试，不能将旧资产测试数量计入本轮验收。
+
+验收加载默认半径会按既有机制更新失配的 VM。本轮三份正式 NVDB 的 VM 缓存被更新，原 VM 字节未恢复；SDF 身份、网格、碰撞附件及元数据核对通过。涉及文件原样保护时，运行前需复制完整 NVDB，不能只保存摘要；性能和参数变体验证优先使用独立资产副本。具体记录见 `REPORT.md`。本地 `outputs` 被忽略，新电脑应重跑，而不是假定报告存在。
 
 ### 11.2 性能与 profiling
 
