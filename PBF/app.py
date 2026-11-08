@@ -190,6 +190,34 @@ def parse_args(argv=None):
     return args
 
 
+def prepare_renderer_params(simulation, *, speed_color_mid, speed_color_max):
+    """Prepare the standalone app's initial camera and renderer settings."""
+    # Focus on the fluid near the floor; distance follows the container footprint.
+    camera_azimuth_deg = 35.0
+    camera_elevation_deg = 25.0
+    camera_distance_scale = 1.75
+    camera_target = wp.vec3(0.5 * simulation.width, 0.25 * simulation.width, 0.25 * simulation.length)
+    azimuth = math.radians(camera_azimuth_deg)
+    elevation = math.radians(camera_elevation_deg)
+    camera_offset = wp.vec3(
+        math.cos(elevation) * math.sin(azimuth),
+        math.sin(elevation),
+        math.cos(elevation) * math.cos(azimuth),
+    )
+    camera_distance = camera_distance_scale * max(simulation.width, simulation.length)
+    camera_pos = camera_target + camera_distance * camera_offset
+    return dict(
+        device=wp.get_device(),
+        title="Warp PBF",
+        scaling=1.0,
+        camera_pos=tuple(camera_pos),
+        camera_front=tuple(-camera_offset),
+        particle_positions=simulation.pos,
+        speed_color_mid=speed_color_mid,
+        speed_color_max=speed_color_max,
+    )
+
+
 def main():
     args = parse_args()
 
@@ -207,32 +235,17 @@ def main():
 
     with wp.ScopedDevice(args.device):
         simulation = create_pbf_simulation(
-            verbose=args.verbose, config=args.config, scene=args.scene,
+            verbose=args.verbose, 
+            config=args.config, 
+            scene=args.scene,
         )
-        # Focus on the fluid near the floor; distance follows the container footprint.
-        camera_azimuth_deg = 35.0
-        camera_elevation_deg = 25.0
-        camera_distance_scale = 1.75
-        camera_target = wp.vec3(0.5 * simulation.width, 0.25 * simulation.width, 0.25 * simulation.length)
-        # camera_target = wp.vec3(0.0, 0.0, 0.0)
-        azimuth = math.radians(camera_azimuth_deg)
-        elevation = math.radians(camera_elevation_deg)
-        camera_offset = wp.vec3(
-            math.cos(elevation) * math.sin(azimuth),
-            math.sin(elevation),
-            math.cos(elevation) * math.cos(azimuth),
+        renderer_params = prepare_renderer_params(
+            simulation,
+            speed_color_mid=args.speed_color_mid, 
+            speed_color_max=args.speed_color_max,
         )
-        camera_distance = camera_distance_scale * max(simulation.width, simulation.length)
-        camera_pos = camera_target + camera_distance * camera_offset
-        renderer = create_pbf_renderer(
-            device=wp.get_device(),
-            title="Warp PBF",
-            scaling=1.0,
-            camera_pos=tuple(camera_pos),
-            camera_front=tuple(-camera_offset),
-            particle_positions=simulation.pos,
-            speed_color_mid=args.speed_color_mid, speed_color_max=args.speed_color_max,
-        )
+        renderer = create_pbf_renderer(**renderer_params)
+        
         frame = 0
         reset_requested = False
 
