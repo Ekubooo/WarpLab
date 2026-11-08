@@ -1,6 +1,6 @@
 # PBF 当前架构与协作标准
 
-更新日期：2026-11-08。适用范围：根目录 `PBF/`、`Sim_Ready/` 及对应根目录测试。
+更新日期：2026-11-09。适用范围：根目录 `PBF/`、`Sim_Ready/` 及对应根目录测试。
 
 本文是供新对话、新 agent、新电脑和其他参与者使用的工程交接文档，不是 skill，也不承担自动执行或授权功能。只描述当前实现、设计约束和工作方法。执行具体任务时，以用户当次要求和实际代码为准；先读相关实现，再参考说明，不能用文档替代代码核对。
 
@@ -15,7 +15,7 @@
 当前范围与能力：
 
 - 场景为 `static` 和 `stairs-rigids`，默认 CLI 场景仍是 `static`。
-- `static` 是阶梯、兔子与容器边界中的流体；`stairs-rigids` 在相同流体和地形上增加两个自由盒子、一个自由球。
+- `static` 是阶梯、兔子与容器边界中的流体；`stairs-rigids` 在相同流体和地形上增加两个自由盒子、一个自由球和一个整体 Spot 刚体。
 - 流体使用 SDF/VM 边界，刚体之间及刚体与场景之间使用 MuJoCo 原生接触。
 - 流固交换的是压力修正产生的反力和力矩。SDF 穿透投影不反馈力，限速、涡量和黏性处理不额外补偿动量。
 - 当前为单场景、单套固定流体配置、单进程一套 PBF 实例的实现；模块级编译常量是这一约束的一部分。
@@ -32,7 +32,7 @@ PBF/
 ├─ boundary_model.py       SDF/VM、边界资产与实例、局部变换、粗筛、GPU 位姿同步
 ├─ coupling.py             PBF 与 MuJoCo 的组合求解器、后端代码选择
 ├─ scene.py                已发布资产装配、静态碰撞与刚体实例、边界绑定
-├─ scene_data.py           基础几何尺寸，生产和运行装配共用的轻量数据
+├─ scene_data.py           刚体几何配方，生产和运行装配共用的轻量数据
 ├─ config_io.py            显式配置读写、JSON 解析与入口规则
 ├─ renderers/
 │  ├─ opengl.py            billboard、速度配色、网格实例、窗口与原始事件
@@ -46,7 +46,7 @@ Sim_Ready/
 ├─ pipelines/
 │  ├─ container.py         容器／地形边界的 prepare、build
 │  ├─ rigid.py             局部实体边界的 prepare、build
-│  └─ preset/pbf.py        PBF 场景配方、CLI、缓存、VM、元数据、整组发布
+│  └─ preset/PBF_preset.py  PBF 场景配方、CLI、缓存、VM、元数据、整组发布
 ├─ geometry.py             通用几何处理、Newton 地形调用与坐标对齐
 ├─ validation.py           实体、空腔等几何校验
 ├─ sdf.py                  离线 SDF 烘焙
@@ -285,13 +285,14 @@ CLI 与演示行为在 `app.py`。OpenGL 组件负责原始事件、键码转换
 ### 8.1 上层编排、下层功能
 
 ```text
-Sim_Ready.pipelines.preset.pbf
+Sim_Ready.pipelines.preset.PBF_preset
   → 读取代码场景配方与显式参数，形成缓存键
-  → 验证并复用构建缓存／发布产物，或完整生产
+  → 验证并复用构建缓存／逐资产复用发布产物，只生产缺失或过期资产
       container.prepare/build
         地形、兔子放置与对齐 → 布尔容器 → 空腔校验 → 兔子凸块 → SDF
       rigid.prepare/build
         局部实体 → 实体校验 → 按需凸分解 → SDF
+        mesh 由 preset 先调用 prepare_rigid → validate_rigid_parts → union
   → 生成 OBJ、JSON 与碰撞附件
   → 调用 PBF VM 预计算入口
   → 验证整组产物
@@ -302,21 +303,22 @@ Sim_Ready.pipelines.preset.pbf
 
 底层 `Sim_Ready` 独立维护，不依赖 demo 工具。程序化地形直接调用公开 `newton.Mesh.create_terrain()`，保留项目自身必要的坐标转换、浮点接缝对齐、墙体与碰撞 boxes 提取。不能把有空腔的整个容器转换为一个凸包。
 
-场景描述目前在代码中，不另建场景 JSON。`scene_data.py` 只共享基础尺寸；实例的密度、初始位置和 body 装配在 `PBF/scene.py`。
+场景描述目前在代码中，不另建场景 JSON。`scene_data.py` 共享盒球尺寸及 Spot 源路径、缩放和朝向；实例的密度、初始位置和 body 装配在 `PBF/scene.py`。
 
 ### 8.2 输入、缓存与发布目录
 
 | 位置 | 内容与规则 |
 | --- | --- |
 | `Sim_Ready/Assets/bunny_flat_bottom.obj` | 当前容器所需源模型，Git 保留 |
-| `Sim_Ready/Assets/spot_triangulated_good.obj` | 保留在 Git 的源模型；当前 PBF 场景不使用它 |
+| `Sim_Ready/Assets/spot_triangulated_good.obj` | Spot 源模型，缩放 0.25，保留原点与 Y-up，Git 保留 |
 | `.cache/sim-ready/pbf/` | 离线构建缓存及诊断，不是运行时资源 |
 | `PBF/Assets/boundary/stairs_scene.*` | OBJ、NVDB、JSON、collision NPZ，共 4 个附件 |
 | `PBF/Assets/rigid/stairs_box.*` | OBJ、NVDB、JSON；两个盒子共享 |
 | `PBF/Assets/rigid/stairs_sphere.*` | OBJ、NVDB、JSON |
+| `PBF/Assets/rigid/stairs_spot.*` | OBJ、NVDB、JSON、collision NPZ，共 4 个附件 |
 | `PBF/config/*.json` | 流体参数副本／记录，Git 保留，只有显式指定才读取 |
 
-默认场景只需源兔子；盒子、球和地形均由代码生成。兔子文件须是约定的 flat-bottom 模型，SHA-256 为 `5c2fc17c5e851b02dd5503ac50bd6456dbb09959d90492a784c3481cef22d529`。来源和许可证信息见 `Sim_Ready/PROVENANCE.md`。
+静态场景只需源兔子，耦合预设还需 Spot；盒子、球和地形均由代码生成。兔子文件须是约定的 flat-bottom 模型，SHA-256 为 `5c2fc17c5e851b02dd5503ac50bd6456dbb09959d90492a784c3481cef22d529`。来源和许可证信息见 `Sim_Ready/PROVENANCE.md`。
 
 生成 JSON 不是用户配置：它保存资产格式版本、几何尺寸／种类、坐标约定、摘要、来源、生成参数，以及静态 boxes 等装配数据。由管线自动生成，不应手工维护或单独移配。
 
@@ -344,13 +346,18 @@ BoundarySystem 持有实际 Volume 生命周期及设备数据；这些资源并
 
 当前动态预设：
 
-| 实例 | 尺寸 | 密度 kg/m³ | 初始世界中心 |
+| 实例 | 尺寸 | 密度 kg/m³ | 局部原点的初始世界位置 |
 | --- | --- | --- | --- |
 | 盒子 A | 边长 0.30 m | 500 | `(2.10, 1.15, 0.55)` |
 | 盒子 B | 边长 0.30 m | 1200 | `(2.45, 1.50, 0.55)` |
 | 球 | 直径 0.30 m | 750 | `(2.45, 1.15, 1.02)` |
+| Spot | 源 OBJ 缩放 0.25 | 750 | `(2.85, 1.15, 1.15)` |
 
 初始旋转为单位旋转，速度为零。基础形状由 Newton 原生 shape 的密度产生质量和惯量，摩擦 0.5、无额外反弹。重复资产共享网格和 Volume，但位姿、body、反力槽位独立。
+
+每个 Spot 实例创建一个 body，挂载全部凸块；Newton 按凸块组合近似计算质量、非零质心与惯量。
+完整 OBJ 和 SDF/VM 均保留资产原点，不移到质心；分别用于渲染和流体查询。
+`RIGIDS` 控制默认实例列表，显式 `rigids=[]` 关闭刚体；未选 Spot 不要求其附件。
 
 静态接触由 24 个对齐 boxes 加兔子凸块构成，挂在 world（body 索引 -1），密度为零。兔子凸块只服务于 MuJoCo 的刚体—静态兔子碰撞；流体和渲染仍使用各自完整边界资源。纯流体 `static` 不消费这些凸块，但静态发布仍带完整碰撞附件。
 
@@ -395,10 +402,10 @@ Test-Path Sim_Ready/Assets/bunny_flat_bottom.obj
 Get-FileHash Sim_Ready/Assets/bunny_flat_bottom.obj -Algorithm SHA256
 
 # 通常准备：复用有效资源，无可用资源时完整生成。
-python -m Sim_Ready.pipelines.preset.pbf --scene stairs-rigids --particle-radius 0.0125
+python -m Sim_Ready.pipelines.preset.PBF_preset --scene stairs-rigids --particle-radius 0.0125
 
 # 仅当要明确验证从源模型完整生成时使用；发布时关闭仿真。
-python -m Sim_Ready.pipelines.preset.pbf --scene stairs-rigids --particle-radius 0.0125 --rebuild
+python -m Sim_Ready.pipelines.preset.PBF_preset --scene stairs-rigids --particle-radius 0.0125 --rebuild
 
 Get-ChildItem PBF/Assets/boundary
 Get-ChildItem PBF/Assets/rigid
@@ -471,7 +478,7 @@ python -B -m tests.sim_ready.verify_build --rebuild
 ## 12. 接手时的工作顺序
 
 1. 读取用户本次目标与允许范围，检查 `git status`，区分已有修改与本次工作。
-2. 从 `app.py → simulation.py → PBF.py/coupling.py` 理解运行；资产任务从 `preset/pbf.py → container.py/rigid.py` 理解生产。
+2. 从 `app.py → simulation.py → PBF.py/coupling.py` 理解运行；资产任务从 `preset/PBF_preset.py → container.py/rigid.py` 理解生产。
 3. 确认依赖、两个源模型、发布目录布局，以及无参数配置与显式 JSON 的区别。
 4. 对照本文的数据所有权和流程不变量，确定最少需要修改的模块；不要把领域细节混进应用循环或渲染器。
 5. 完成与改动直接相关的验证，只有失败、新变更或明确风险才扩大／重复测试；不要把未跑的验收写成通过。

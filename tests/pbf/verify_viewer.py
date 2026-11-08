@@ -3,7 +3,9 @@
 import argparse
 import json
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 from unittest.mock import patch
 
 import numpy as np
@@ -55,6 +57,9 @@ def main():
                 assert self.get_pixels(pixels, split_up_tiles=False, use_uint8=True)
                 Image.fromarray(pixels.numpy()).save(args.output / f"frame-{frame}.png")
                 print(f"Rendered frame {frame}, time={simulation.sim_time}", flush=True)
+            if frame == 60 and simulation.is_coupled:
+                moved = simulation.state.body_q.numpy() != initial[2]
+                assert moved.any(axis=1).all(), "Every selected rigid must move"
             keys = {60: key.G, 75: key.Q, 90: key.E, 105: key.X, 120: key.R, 124: key.P}
             if frame in keys:
                 self._key_press_callback(keys[frame], 0)
@@ -123,7 +128,7 @@ def main():
     assert len(particles[0].GetAttribute("positions").Get(samples[0])) == simulation.n
     if simulation.is_coupled:
         meshes = [p for p in stage.Traverse() if p.GetTypeName() == "Mesh"]
-        assert len(meshes) == 4, [(str(p.GetPath()), p.GetTypeName()) for p in stage.Traverse()]
+        assert len(meshes) == 1 + simulation.model.body_count, [(str(p.GetPath()), p.GetTypeName()) for p in stage.Traverse()]
         assert all(any(a.GetTimeSamples() for a in mesh.GetAttributes()) for mesh in meshes)
     result = dict(particles=simulation.n, frames=150, first_frame_unadvanced=True,
                   scene=args.scene, bodies=simulation.model.body_count,
@@ -135,4 +140,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    from PBF import scene
+    with tempfile.TemporaryDirectory() as directory:
+        assets = Path(directory) / "Assets"
+        shutil.copytree(scene.ASSET_DIR, assets)
+        with patch.object(scene, "ASSET_DIR", assets):
+            main()

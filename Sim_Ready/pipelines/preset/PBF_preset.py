@@ -1,4 +1,4 @@
-"""Build and publish the current PBF scenes, independently of runtime assembly."""
+"""PBF preset: build and publish assets independently of runtime assembly."""
 
 import argparse
 from dataclasses import asdict, replace
@@ -11,6 +11,7 @@ import tempfile
 from ...asset_io import file_digest, sdf_digest
 from ...config import GeometryOptions, BakeOptions
 from ...publish import publish_files
+from PBF.scene_data import RIGID_ASSETS
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,20 +27,24 @@ def asset_names(scene):
     if scene not in ("static", "stairs-rigids"):
         raise ValueError(f"Unknown PBF scene: {scene}")
     return ("boundary/stairs_scene",) if scene == "static" else (
-        "boundary/stairs_scene", "rigid/stairs_box", "rigid/stairs_sphere")
+        "boundary/stairs_scene", *(f"rigid/stairs_{key}" for key in RIGID_ASSETS))
+
+
+def _has_collision(name):
+    return name == "boundary/stairs_scene" or RIGID_ASSETS[name.removeprefix("rigid/stairs_")]["kind"] == "mesh"
 
 
 def build_recipe(scene, config):
-    from PBF.scene_data import BOX_SIZE, SPHERE_RADIUS, SPHERE_SUBDIVISIONS
     from ...collision import COACD_OPTIONS, COACD_VERSION
 
     support = max(.05, 4. * config.particle_radius)
     geometry = {"boundary/stairs_scene": dict(kind="stairs", version=1),
-                "rigid/stairs_box": dict(kind="box", size=[BOX_SIZE] * 3),
-                "rigid/stairs_sphere": dict(kind="sphere", radius=SPHERE_RADIUS,
-                                            subdivisions=SPHERE_SUBDIVISIONS)}
+                **{f"rigid/stairs_{key}": value for key, value in RIGID_ASSETS.items()}}
+    selected = {name: geometry[name] for name in asset_names(scene)}
     recipe = dict(version=BUILD_VERSION, layout_version=LAYOUT_VERSION, source=file_digest(SOURCE),
-        geometry={name: geometry[name] for name in asset_names(scene)},
+        geometry=selected,
+        mesh_sources={name: file_digest(ROOT / "Assets" / description["source"])
+                      for name, description in selected.items() if description["kind"] == "mesh"},
         terrain=asdict(GeometryOptions()),
         static_bake=asdict(BakeOptions(max_support_radius=support)),
         rigid_bake=asdict(BakeOptions(voxel_size=.005, max_support_radius=support)),
@@ -52,11 +57,16 @@ def build_recipe(scene, config):
 def prepare_geometry(recipe):
     import numpy as np
     from .. import container, rigid
+    from ... import geometry, validation
 
     scene, visible, static_boxes = container.prepare(SOURCE, options=GeometryOptions(**recipe["terrain"]))
     meshes = {"boundary/stairs_scene": visible}
     for name, description in recipe["geometry"].items():
-        if name != "boundary/stairs_scene":
+        if description["kind"] == "mesh":
+            source = geometry.prepare_rigid(ROOT / "Assets" / description["source"],
+                scale=description["scale"], obj_up_axis=description["obj_up_axis"])
+            meshes[name] = geometry.union(validation.validate_rigid_parts(source))
+        elif name != "boundary/stairs_scene":
             meshes[name] = rigid.prepare(description)
     if np.asarray(static_boxes).shape != (24, 2, 3):
         raise ValueError("The current stairs recipe requires 24 collision boxes")
@@ -88,7 +98,7 @@ def validate_asset(root, name, description, device):
         _check_volume_map_layout(sdf, vm)
         if not np.array_equal(sdf.get_tiles().numpy(), vm.get_tiles().numpy()):
             raise ValueError(f"VM tile layout differs: {stem}")
-    if name == "boundary/stairs_scene":
+    if _has_collision(name):
         path = stem.with_suffix(".collision.npz")
         if file_digest(path) != metadata["collision_sha256"]:
             raise ValueError(f"Collision digest differs: {stem}")
@@ -96,6 +106,7 @@ def validate_asset(root, name, description, device):
             hulls = [trimesh.Trimesh(data[f"vertices_{i}"], data[f"faces_{i}"], process=False)
                      for i in range(int(data["count"]))]
         _validate_hulls(hulls)
+    if name == "boundary/stairs_scene":
         boxes = np.asarray(metadata["static_boxes"])
         if boxes.shape != (24, 2, 3) or not np.isfinite(boxes).all() or np.any(boxes[:, 1] <= 0):
             raise ValueError(f"Invalid static collision boxes: {stem}")
@@ -105,7 +116,7 @@ def validate_asset(root, name, description, device):
 def asset_files(root, names):
     return [root / (name + suffix) for name in names
             for suffix in ((".obj", ".nvdb", ".json", ".collision.npz")
-                           if name == "boundary/stairs_scene" else (".obj", ".nvdb", ".json"))]
+                           if _has_collision(name) else (".obj", ".nvdb", ".json"))]
 
 
 def copy_assets(source, destination, names):
@@ -116,43 +127,67 @@ def copy_assets(source, destination, names):
 
 
 def reuse_published(root, stage, recipe, meshes, static_boxes, device):
-    """Adopt a complete verified set; no source code or output from demos is used."""
+    """Copy matching assets individually; a partial or corrupt group is an error."""
+    reused = set()
+    for name, description in recipe["geometry"].items():
+        if all(path.is_file() for path in asset_files(stage, (name,))):
+            continue
+        files = asset_files(root, (name,))
+        if not any(path.exists() for path in files):
+            continue
+        for path in files:
+            if not path.is_file():
+                raise FileNotFoundError(f"Incomplete published asset: {path}")
+        # Validate integrity against the stored recipe before deciding whether
+        # it is stale. Changing a source/recipe permits rebuilding, not corruption.
+        stored_description = json.loads((root / name).with_suffix(".json").read_text(encoding="utf-8"))["geometry"]
+        metadata, stored, sdf = validate_asset(root, name, stored_description, device)
+        if _matches_recipe(name, description, metadata, stored, sdf, recipe, meshes[name], static_boxes):
+            copy_assets(root, stage, (name,))
+            reused.add(name)
+    if reused:
+        print(f"Reusing verified published assets: {root}: {', '.join(sorted(reused))}", flush=True)
+    return reused
+
+
+def _matches_recipe(name, description, metadata, stored, sdf, recipe, generated, static_boxes):
+    """Check build inputs separately from published-file integrity."""
     import numpy as np
     from PBF.boundary_model import _check_sdf_support
 
-    names = tuple(recipe["geometry"])
-    if not all(p.is_file() for p in asset_files(root, names)):
+    if metadata["geometry"] != description:
         return False
-    for name, description in recipe["geometry"].items():
-        metadata, stored, sdf = validate_asset(root, name, description, device)
-        generated = meshes[name]
-        precision = 8 if name == "boundary/stairs_scene" else 17
-        if (generated.vertices.shape != stored.vertices.shape
-                or not np.allclose(np.round(generated.vertices, precision), stored.vertices,
-                                   rtol=0., atol=0. if name == "boundary/stairs_scene" else 1e-15)
-                or not np.array_equal(generated.faces, stored.faces)):
+    is_static = name == "boundary/stairs_scene"
+    precision = 8 if is_static else 17
+    if (generated.vertices.shape != stored.vertices.shape
+            or not np.allclose(np.round(generated.vertices, precision), stored.vertices,
+                               rtol=0., atol=0. if is_static else 1e-15)
+            or not np.array_equal(generated.faces, stored.faces)):
+        return False
+    build = metadata["build"]
+    if (build.get("dependencies", recipe["dependencies"]) != recipe["dependencies"]
+            or build.get("producer_version", 1) != BUILD_VERSION):
+        return False
+    bake = recipe["static_bake" if is_static else "rigid_bake"]
+    if not np.allclose(sdf.get_voxel_size(), bake["voxel_size"], rtol=1e-6, atol=0.):
+        return False
+    if is_static:
+        if (metadata["sources"] != {SOURCE.name: recipe["source"]}
+                or build["geometry"] != recipe["terrain"]
+                or build["decomposition"] != recipe["decomposition"]
+                or not np.array_equal(metadata["static_boxes"], static_boxes)):
             return False
-        if metadata["build"].get("dependencies", recipe["dependencies"]) != recipe["dependencies"]:
+    elif description["kind"] == "mesh":
+        if (metadata["sources"] != {description["source"]: recipe["mesh_sources"][name]}
+                or build["decomposition"] != recipe["decomposition"]
+                or any(build.get(key) != value for key, value in bake.items())):
             return False
-        if metadata["build"].get("producer_version", 1) != BUILD_VERSION:
-            return False
-        bake = recipe["static_bake" if name == "boundary/stairs_scene" else "rigid_bake"]
-        if not np.allclose(sdf.get_voxel_size(), bake["voxel_size"], rtol=1e-6, atol=0.):
-            return False
-        if name == "boundary/stairs_scene":
-            if (metadata["sources"] != {SOURCE.name: recipe["source"]}
-                    or metadata["build"]["geometry"] != recipe["terrain"]
-                    or metadata["build"]["decomposition"] != recipe["decomposition"]
-                    or not np.array_equal(metadata["static_boxes"], static_boxes)):
-                return False
-        elif metadata["build"].get("voxel_size") != bake["voxel_size"]:
-            return False
-        try:
-            _check_sdf_support(sdf, recipe["static_bake"]["max_support_radius"])
-        except ValueError:
-            return False
-    copy_assets(root, stage, names)
-    print(f"Reusing verified published assets: {root}", flush=True)
+    elif build.get("voxel_size") != bake["voxel_size"]:
+        return False
+    try:
+        _check_sdf_support(sdf, bake["max_support_radius"])
+    except ValueError:
+        return False
     return True
 
 
@@ -161,35 +196,43 @@ def generate_assets(stage, recipe, scene, meshes, static_boxes, device):
     import warp as wp
     from .. import container, rigid
 
-    products = {"boundary/stairs_scene": container.build(scene, meshes["boundary/stairs_scene"], stage / "boundary/stairs_scene",
-        geometry_options=GeometryOptions(**recipe["terrain"]), bake_options=BakeOptions(**recipe["static_bake"]),
-        collision_cache=stage / "collision-cache", collision_name="bunny", device=device)}
+    products = {}
+    if "boundary/stairs_scene" in meshes:
+        products["boundary/stairs_scene"] = container.build(scene, meshes["boundary/stairs_scene"], stage / "boundary/stairs_scene",
+            geometry_options=GeometryOptions(**recipe["terrain"]), bake_options=BakeOptions(**recipe["static_bake"]),
+            collision_cache=stage / "collision-cache", collision_name="bunny", device=device)
     for name, mesh in meshes.items():
         if name == "boundary/stairs_scene":
             continue
         products[name] = rigid.build(mesh, stage / name, bake_options=BakeOptions(**recipe["rigid_bake"]),
+                                     collision_cache=stage / "collision-cache" if _has_collision(name) else None,
                                      device=device)
     # The preset owns the published attachment format and the scene-wide transaction.
     for name, (mesh_path, sdf_path, hulls) in products.items():
         stem = stage / name
         is_static = name == "boundary/stairs_scene"
         bake = BakeOptions(**recipe["static_bake" if is_static else "rigid_bake"])
+        description = recipe["geometry"][name]
+        sources = {SOURCE.name: recipe["source"]} if is_static else (
+            {description["source"]: recipe["mesh_sources"][name]} if description["kind"] == "mesh" else {})
         with sdf_path.open("rb") as stream:
             volume = wp.Volume.load_from_nvdb(stream, device=device)
         metadata = dict(version=1, geometry=recipe["geometry"][name], local_frame="asset",
             mesh_sha256=file_digest(mesh_path), sdf_sha256=sdf_digest(volume),
-            sources={SOURCE.name: recipe["source"]} if is_static else {},
+            sources=sources,
             build=dict(geometry=recipe["terrain"], decomposition=recipe["decomposition"],
                        bake=asdict(bake), dependencies=recipe["dependencies"]) if is_static else
-                  dict(asdict(bake), decomposition=None, dependencies=recipe["dependencies"]))
-        if is_static:
+                  dict(asdict(bake), decomposition=recipe["decomposition"] if _has_collision(name) else None,
+                       dependencies=recipe["dependencies"]))
+        if _has_collision(name):
             arrays = dict(count=np.asarray(len(hulls), dtype=np.int32))
             for i, hull in enumerate(hulls):
                 arrays[f"vertices_{i}"] = np.asarray(hull.vertices, dtype=np.float64)
                 arrays[f"faces_{i}"] = np.asarray(hull.faces, dtype=np.int32)
             np.savez_compressed(stem.with_suffix(".collision.npz"), **arrays)
-            metadata.update(static_boxes=static_boxes,
-                            collision_sha256=file_digest(stem.with_suffix(".collision.npz")))
+            metadata["collision_sha256"] = file_digest(stem.with_suffix(".collision.npz"))
+        if is_static:
+            metadata["static_boxes"] = static_boxes
         metadata["build"]["producer_version"] = BUILD_VERSION
         stem.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 
@@ -224,14 +267,13 @@ def build_scene_assets(scene, config=None, *, device="cuda:0", output_dir=None,
             print(f"Build cache hit: {cache}", flush=True)
         else:
             prepared, meshes, boxes = prepare_geometry(recipe)
-            reused = False
             if not rebuild:
                 for candidate in dict.fromkeys((root, OUTPUT)):
-                    if reuse_published(candidate, stage, recipe, meshes, boxes, device):
-                        reused = True
-                        break
-            if not reused:
-                generate_assets(stage, recipe, prepared, meshes, boxes, device)
+                    reuse_published(candidate, stage, recipe, meshes, boxes, device)
+            pending = {name: mesh for name, mesh in meshes.items()
+                       if not all(path.is_file() for path in asset_files(stage, (name,)))}
+            if pending:
+                generate_assets(stage, recipe, prepared, pending, boxes, device)
         for name, description in recipe["geometry"].items():
             # VM precomputation is the same implementation as startup's cache repair.
             load_boundary_volumes((stage / name).with_suffix(".nvdb"),

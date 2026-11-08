@@ -106,7 +106,7 @@ class BoundaryLoadingTests(unittest.TestCase):
                     kernels.PBF._init_boundaries(solver, boundaries)
 
     def test_instance_counts_step_graph_and_reset_in_isolated_processes(self):
-        for count in (0, 1, 4):
+        for count in (0, 1, 4, "spot", "spot-pair", "default"):
             with self.subTest(count=count):
                 result = subprocess.run(
                     [sys.executable, "-B", "-m", "tests.pbf.boundary_loading_case", str(count)],

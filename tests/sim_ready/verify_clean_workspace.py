@@ -1,4 +1,4 @@
-"""Rebuild and run PBF from code and a manually supplied bunny, without old assets."""
+"""Rebuild and run PBF from code and the two source OBJs, without old assets."""
 
 import argparse
 import json
@@ -32,16 +32,18 @@ def prepare_workspace(workspace):
         (directory / "__init__.py").write_text("", encoding="utf-8")
     for name in ("verify_viewer.py", "verify_coupled.py", "coupled_lifecycle_case.py"):
         shutil.copy2(ROOT / "tests/pbf" / name, workspace / "tests/pbf" / name)
-    source = ROOT / "Sim_Ready/Assets/bunny_flat_bottom.obj"
-    destination = workspace / "Sim_Ready/Assets" / source.name
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, destination)
+    sources = [ROOT / "Sim_Ready/Assets" / name for name in
+               ("bunny_flat_bottom.obj", "spot_triangulated_good.obj")]
+    for source in sources:
+        destination = workspace / "Sim_Ready/Assets" / source.name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
     assert not (workspace / "PBF/Assets").exists()
     assert not (workspace / ".cache").exists()
     assert not (workspace / "demos/PBF_Rigid").exists()
     assets = [p for p in workspace.rglob("*") if p.suffix in (".obj", ".nvdb", ".npz", ".json")]
-    assert assets == [destination], assets
-    return file_digest(source)
+    assert set(assets) == {workspace / "Sim_Ready/Assets" / source.name for source in sources}, assets
+    return {source.name: file_digest(source) for source in sources}
 
 
 def run(workspace, output, name, args, env):
@@ -70,15 +72,15 @@ def main():
     temporary.mkdir()
     env["TEMP"] = env["TMP"] = str(temporary)
     # No --rebuild: demonstrate that a clean checkout's ordinary command can bootstrap.
-    run(workspace, output, "clean-build", ["-m", "Sim_Ready.pipelines.preset.pbf", "--scene", "stairs-rigids"], env)
+    run(workspace, output, "clean-build", ["-m", "Sim_Ready.pipelines.preset.PBF_preset", "--scene", "stairs-rigids"], env)
     origin_check = """
 from pathlib import Path
 import json, sys
-from Sim_Ready.pipelines.preset import pbf
+from Sim_Ready.pipelines.preset import PBF_preset
 from PBF import scene
 root = Path.cwd().resolve()
-assert pbf.PROJECT == root and pbf.OUTPUT == root / 'PBF/Assets'
-assert pbf.CACHE == root / '.cache/sim-ready/pbf'
+assert PBF_preset.PROJECT == root and PBF_preset.OUTPUT == root / 'PBF/Assets'
+assert PBF_preset.CACHE == root / '.cache/sim-ready/pbf'
 assert scene.ASSET_DIR == root / 'PBF/Assets'
 assert all(Path(module.__file__).resolve().is_relative_to(root)
     for name, module in sys.modules.items()
@@ -96,10 +98,11 @@ print('Isolated import and asset paths verified')
     from pxr import Usd
     stage = Usd.Stage.Open(str(output / "clean-viewer/static.usd"))
     meshes = sorted(str(prim.GetPath()) for prim in stage.Traverse() if prim.GetTypeName() == "Mesh")
-    assert meshes == [f"/root/boundary_{i}" for i in range(4)], meshes
+    from PBF.scene import RIGIDS
+    assert meshes == [f"/root/boundary_{i}" for i in range(1 + len(RIGIDS))], meshes
     artifacts = sorted(str(p.relative_to(workspace)) for p in (workspace / "PBF/Assets").rglob("*") if p.is_file())
     report = dict(workspace=str(workspace), source_sha256=source_digest,
-                  initial_asset_files=["Sim_Ready/Assets/bunny_flat_bottom.obj"],
+                  initial_asset_files=[f"Sim_Ready/Assets/{name}" for name in source_digest],
                   no_prior_assets_or_geometry_cache=True, isolated_imports=True,
                   generated=artifacts, coupled_seconds=10, lifecycle=True, ogl_and_usd=True,
                   usd_boundary_meshes=meshes)

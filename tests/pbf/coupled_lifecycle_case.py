@@ -107,7 +107,8 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("outputs/pbf-newton/coupled-lifecycle.json"))
     args = parser.parse_args()
     with wp.ScopedDevice("cuda:0"):
-        sim = Simulation(scene="stairs-rigids")
+        from PBF.scene import RIGIDS
+        sim = Simulation(scene="stairs-rigids", rigids=RIGIDS[:3])
         assert sim.n == 195525 and sim.model.body_count == 3
         initial = state_values(sim)
         pointers = [(s.particle_q.ptr, s.particle_qd.ptr, s.body_q.ptr) for s in sim.states]

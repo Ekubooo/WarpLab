@@ -24,7 +24,8 @@ class RigidCollisionCases:
         builder = newton.ModelBuilder(up_axis=newton.Axis.Y)
         builder.gravity = (0., 0., 0.)
         SolverMuJoCo.register_custom_attributes(builder)
-        self.bodies = scene.add_rigid_scene(builder, scene.load_rigid_assets())
+        rigids = scene.RIGIDS[:3]
+        self.bodies = scene.add_rigid_scene(builder, scene.load_rigid_assets(rigids=rigids), rigids=rigids)
         # A sentinel confirms that the rigid backend leaves particle output alone.
         builder.add_particles(pos=[(1., 2., .8)], vel=[(.1, .2, .3)], mass=[.0125], radius=[.0125])
         self.model = builder.finalize(device=self.device)

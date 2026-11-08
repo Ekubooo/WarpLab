@@ -17,10 +17,18 @@ from .coupled_lifecycle_case import compare_result, state_values
 
 
 def main():
-    count = int(sys.argv[1])
+    case = sys.argv[1]
     candidates = (scene.RIGIDS[2], *scene.RIGIDS[:2],
                   replace(scene.RIGIDS[0], name="box_c", center=(1.8, 1.5, .8)))
-    rigids = candidates[:count]
+    if case == "spot":
+        rigids = (scene.RIGIDS[3],)
+    elif case == "spot-pair":
+        rigids = (scene.RIGIDS[3], replace(scene.RIGIDS[3], name="spot_b", center=(2.1, 1.5, 1.15)))
+    elif case == "default":
+        rigids = scene.RIGIDS
+    else:
+        rigids = candidates[:int(case)]
+    count = len(rigids)
     config = replace(PBFConfig(), block_start=(2., 1.1, .5), block_end=(2.3, 1.4, .8))
     with tempfile.TemporaryDirectory() as directory, wp.ScopedDevice("cuda:0"):
         root = Path(directory)
@@ -32,9 +40,9 @@ def main():
                 destination = root / (name + suffix)
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(scene.ASSET_DIR / (name + suffix), destination)
-        if rigids:
-            name = "boundary/stairs_scene.collision.npz"
-            shutil.copy2(scene.ASSET_DIR / name, root / name)
+            collision = scene.ASSET_DIR / (name + ".collision.npz")
+            if rigids and collision.is_file():
+                shutil.copy2(collision, root / (name + ".collision.npz"))
         with patch.object(scene, "ASSET_DIR", root), \
                 patch.object(boundary_model, "_load_boundary_volumes",
                              wraps=boundary_model._load_boundary_volumes) as load:

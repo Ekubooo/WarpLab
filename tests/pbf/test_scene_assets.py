@@ -25,7 +25,7 @@ def digest(path):
 class SceneAssetTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.assets = scene.load_rigid_assets()
+        cls.assets = scene.load_rigid_assets(rigids=scene.RIGIDS[:3])
 
     def test_published_meshes_and_collision(self):
         for name in ("boundary/stairs_scene", "rigid/stairs_box", "rigid/stairs_sphere"):
@@ -52,7 +52,7 @@ class SceneAssetTests(unittest.TestCase):
 
     def test_native_shape_mass_inertia_and_mapping(self):
         builder = newton.ModelBuilder(up_axis=newton.Axis.Y)
-        body_ids = scene.add_rigid_scene(builder, self.assets)
+        body_ids = scene.add_rigid_scene(builder, self.assets, rigids=scene.RIGIDS[:3])
         model = builder.finalize(device="cpu")
         self.assertEqual(body_ids, [0, 1, 2])
         self.assertEqual(model.body_count, 3)
@@ -61,7 +61,7 @@ class SceneAssetTests(unittest.TestCase):
         np.testing.assert_allclose(model.body_mass.numpy(), expected_mass, rtol=1e-6)
         np.testing.assert_allclose(model.body_com.numpy(), 0., atol=1e-7)
         np.testing.assert_allclose(model.body_inertia.numpy(), expected_inertia[:, None, None] * np.eye(3), rtol=1e-6)
-        np.testing.assert_allclose(model.body_q.numpy()[:, :3], [item.center for item in scene.RIGIDS], atol=1e-7)
+        np.testing.assert_allclose(model.body_q.numpy()[:, :3], [item.center for item in scene.RIGIDS[:3]], atol=1e-7)
         self.assertEqual(np.count_nonzero(model.shape_body.numpy() == -1), 24 + len(self.assets.bunny_hulls))
         for body in body_ids:
             self.assertEqual(np.count_nonzero(model.shape_body.numpy() == body), 1)

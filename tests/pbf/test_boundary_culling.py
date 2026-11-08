@@ -50,9 +50,10 @@ def compare(data: BoundaryDeviceData, instance: int, points: wp.array(dtype=wp.v
 class BoundaryCullingTests(unittest.TestCase):
     def test_published_assets_pressure_and_projection(self):
         with wp.ScopedDevice("cuda:0"):
-            assets = scene.load_rigid_assets()
+            rigids = scene.RIGIDS[:3]
+            assets = scene.load_rigid_assets(rigids=rigids)
             with patch("trimesh.load", wraps=trimesh.load) as loader:
-                boundaries = scene.load_rigid_boundaries(assets, .05, wp.get_device())
+                boundaries = scene.load_rigid_boundaries(assets, .05, wp.get_device(), rigids=rigids)
                 self.assertEqual(loader.call_count, 2)  # two boxes share one mesh
                 meshes = scene.load_render_meshes(boundaries)
                 self.assertEqual(loader.call_count, 3)  # only static mesh remains

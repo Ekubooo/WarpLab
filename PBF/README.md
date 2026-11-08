@@ -12,7 +12,7 @@ python -m PBF.app --particle-radius 0.0125 --substeps 3 --pressure-iterations 3
 python -m PBF.app --particle-radius 0.0125 --substeps 3 --pressure-iterations 3 --cuda-graph
 ```
 
-原阶梯兔子场景加入两个盒子与一个球：
+原阶梯兔子场景加入两个盒子、一个球和一个整体 Spot 刚体：
 
 ```powershell
 python -m PBF.app --scene stairs-rigids --particle-radius 0.0125 --substeps 3 --pressure-iterations 3 --cuda-graph
@@ -22,8 +22,44 @@ python -m PBF.PBF --scene stairs-rigids --num-frames 30 --stage-path outputs/pbf
 Python 调用可通过 `Simulation(..., rigids=...)` 或 `create_pbf_simulation(..., rigids=...)`
 指定启动刚体列表：`None` 使用场景默认值，`()` 关闭刚体，其他序列按顺序创建实例。
 例如 `rigids=[RIGIDS[2], RIGIDS[0]]` 创建一个球和一个盒子（`RIGIDS` 来自 `PBF.scene`）。
-列表会转成 tuple；重复资产共享 SDF/VM，实例拥有各自的 body。目前仅支持 box/sphere，
-不支持运行时增删。静态容器和所选动态资产统一通过 `boundary_model.load_boundaries()` 加载。
+列表会转成 tuple；支持共享配方中注册的 box/sphere/spot，不支持运行时增删。
+静态容器和所选动态资产统一通过 `boundary_model.load_boundaries()` 加载。
+
+### Spot 的准备与实例配置
+
+```powershell
+python -m Sim_Ready.pipelines.preset.PBF_preset --scene stairs-rigids
+python -m PBF.app --scene stairs-rigids --cuda-graph
+```
+
+第一条离线命令逐资产复用已校验的产物，只生成缺失或过期资产；无需 `--rebuild`。
+`PBF/scene_data.py` 的 `RIGID_ASSETS` 定义几何；`PBF/scene.py` 的 `RIGIDS`
+定义默认实例。Spot 源模型缩放 0.25，保留原点和 Y-up；`center` 表示该局部原点的
+世界位置，不是质心。默认追加项为：
+
+```python
+RigidInstance("spot", "spot", 750.0, (2.85, 1.15, 1.15))
+```
+
+编辑 `RIGIDS` 即可改变带渲染 app 的默认配置；也可在 Python 创建 Simulation 时传入列表：
+
+```python
+from PBF.scene import RIGIDS, RigidInstance
+from PBF.simulation import create_pbf_simulation
+
+# 例：删除球体，保留两个盒子与 Spot，再增加一个 Spot。
+rigids = [r for r in RIGIDS if r.name != "sphere"]
+rigids.append(RigidInstance("spot_b", "spot", 750.0, (2.1, 1.8, 1.15)))
+sim = create_pbf_simulation(scene="stairs-rigids", rigids=rigids)
+# 删除 Spot：改为 [r for r in RIGIDS if r.asset != "spot"]。
+# 仅一个 Spot：rigids=[RIGIDS[3]]；关闭全部刚体：rigids=[]。
+```
+
+重复 Spot 共享完整 OBJ、SDF/VM 和凸块 Mesh；每个实例仍拥有独立 Newton body、
+位姿、速度和质量属性。每个 body 挂载该资产的全部凸块，质量／质心／惯量由 Newton
+按凸块组合和实例密度近似计算。流体查询使用完整实体 SDF/VM，渲染使用完整 OBJ。
+修改实例位置／数量／密度无需重新烘焙；修改几何配方后须先重新执行离线命令。
+这是已注册 mesh 的接入，不是任意 OBJ 自动导入，也不包含 Spot 关节或控制策略。
 
 This independent package starts from `demos/fluid/PBF`, retaining its major
 kernels and `Prologue → Solver → Epilogue` flow. It uses Newton 1.7.0 Model/State
@@ -73,7 +109,7 @@ python -m PBF.PBF --help
 | --- | --- | --- |
 | `-h`, `--help` | — | 显示帮助并退出 |
 | `--device DEVICE` | Warp 自动选择 | 设备，例如 `cuda:0`；当前体积图路径需要 CUDA |
-| `--scene static\|stairs-rigids` | `static` | 原静态场景，或同规模流体加三个自由刚体；两个入口均支持 |
+| `--scene static\|stairs-rigids` | `static` | 原静态场景，或同规模流体加四个自由刚体；两个入口均支持 |
 | `--num-frames N` | OpenGL：`0`；USD：`480` | OpenGL 的 `0` 表示直到关闭窗口；USD 入口推进 N 帧，`0` 不推进 |
 | `--verbose` | 关闭 | 输出更详细的计时信息 |
 | `--config PATH` | 不加载 JSON | 从指定 JSON 文件读取流体配置 |
@@ -133,7 +169,7 @@ USD 入口 `python -m PBF.PBF` 不支持上面的粒子半径、子步数等 Ope
 - `boundary_model.py`: SDF/VM loading and caching, shared asset instances,
   body mapping, local transforms and GPU boundary/COM synchronization.
 - `scene.py`: published stairs collision and the selected rigid instance list
-  (the coupled preset defaults to three instances).
+  (the coupled preset defaults to four instances).
   `coupling.py`: one PBF → pressure reaction → MuJoCo substep.
 
 ```text
@@ -223,35 +259,35 @@ publishes this scene offline; demo and archive resources remain unchanged.
 
 ```powershell
 python -m pip install -r Sim_Ready/requirements.txt
-python -m Sim_Ready.pipelines.preset.pbf --scene static
-python -m Sim_Ready.pipelines.preset.pbf --scene stairs-rigids
+python -m Sim_Ready.pipelines.preset.PBF_preset --scene static
+python -m Sim_Ready.pipelines.preset.PBF_preset --scene stairs-rigids
 ```
 
 新电脑确认 `Sim_Ready/Assets/bunny_flat_bottom.obj` 已拉取；该源模型与
 `spot_triangulated_good.obj` 保留在 Git，全部生成附件忽略。所需源文件摘要、依赖安装和完整还原步骤
-见 `Sim_Ready/README.md`。当前场景无需 Spot；盒子、球与地形由代码生成。
+见 `Sim_Ready/README.md`。耦合场景需要 Spot 源模型；盒子、球与地形由代码生成。
 场景配方仍在代码中，流体参数 JSON 保留为副本／记录，不默认读取。
 
 发布目录分为 `PBF/Assets/boundary/stairs_scene.*`（静态容器与碰撞附件）和
-`PBF/Assets/rigid/stairs_box.*`、`stairs_sphere.*`（动态边界）。
+`PBF/Assets/rigid/stairs_box.*`、`stairs_sphere.*`、`stairs_spot.*`（动态边界）。
 一次 `stairs-rigids` 准备即可同时供静态、耦合场景使用。仅从源模型验证完整生成时：
 
 ```powershell
-python -m Sim_Ready.pipelines.preset.pbf --scene stairs-rigids --particle-radius 0.0125 --rebuild
+python -m Sim_Ready.pipelines.preset.PBF_preset --scene stairs-rigids --particle-radius 0.0125 --rebuild
 python -m PBF.app --scene stairs-rigids --particle-radius 0.0125 --substeps 3 --pressure-iterations 3 --cuda-graph
 ```
 
-`preset/pbf.py` 统一管理场景、缓存和发布，分别调用 `container.py` 与 `rigid.py`
+`preset/PBF_preset.py` 统一管理场景、缓存和发布，分别调用 `container.py` 与 `rigid.py`
 完成两类边界资产的处理；底层不创建 Simulation，也不自行发布到运行目录。
 
 默认验证复用现有正式资产或独立缓存；缺少可复用产物时从源模型完整生成。
 需要更大的 SDF 支持半径时，使用与仿真一致的配置或半径：
 
 ```powershell
-python -m Sim_Ready.pipelines.preset.pbf --scene stairs-rigids --particle-radius 0.013
-python -m Sim_Ready.pipelines.preset.pbf --scene stairs-rigids --config PBF/config/default_para.json
+python -m Sim_Ready.pipelines.preset.PBF_preset --scene stairs-rigids --particle-radius 0.013
+python -m Sim_Ready.pipelines.preset.PBF_preset --scene stairs-rigids --config PBF/config/default_para.json
 # 完整重建先发布到独立目录，便于和现有基准比较。
-python -m Sim_Ready.pipelines.preset.pbf --scene stairs-rigids --rebuild --output-dir outputs/pbf-newton/rebuilt-assets
+python -m Sim_Ready.pipelines.preset.PBF_preset --scene stairs-rigids --rebuild --output-dir outputs/pbf-newton/rebuilt-assets
 ```
 
 `--config` 与 `--particle-radius` 互斥。现有默认动态资产支持 `h <= 0.05 m`；
@@ -324,7 +360,7 @@ convexity and complete tile equality are checked in tests, not per startup.
 Dynamic SDFs have 0.005 m voxels and support `h <= 0.05 m` (`r <= 0.0125 m`).
 Changing particle radius refreshes VM in this package only; exceeding SDF support
 requires offline rebaking and replacing the complete matching published asset.
-The dedicated offline PBF pipeline is `Sim_Ready.pipelines.preset.pbf`; it is not a
+The dedicated offline PBF pipeline is `Sim_Ready.pipelines.preset.PBF_preset`; it is not a
 general asset registry. Geometry processing never runs during simulation startup.
 
 Validation responsibilities: PBFConfig owns parameter types/ranges; JSON owns

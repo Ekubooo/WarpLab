@@ -10,7 +10,7 @@ import trimesh
 import warp as wp
 
 from Sim_Ready.asset_io import file_digest, sdf_digest
-from Sim_Ready.pipelines.preset import pbf
+from Sim_Ready.pipelines.preset import PBF_preset
 
 
 @wp.kernel(enable_backward=False)
@@ -22,10 +22,10 @@ def sample(grid: wp.uint64, points: wp.array(dtype=wp.vec3), values: wp.array(dt
 def compare_generated(reference, generated, scene="stairs-rigids"):
     results = {}
     rng = np.random.default_rng(0)
-    for name in pbf.asset_names(scene):
+    for name in PBF_preset.asset_names(scene):
         stem, fresh = reference / name, generated / name
         old_meta = json.loads(stem.with_suffix(".json").read_text(encoding="utf-8"))
-        new_meta, new_mesh, new_sdf = pbf.validate_asset(generated, name, old_meta["geometry"], "cuda:0")
+        new_meta, new_mesh, new_sdf = PBF_preset.validate_asset(generated, name, old_meta["geometry"], "cuda:0")
         old_mesh = trimesh.load(stem.with_suffix(".obj"), force="mesh", process=False)
         np.testing.assert_array_equal(old_mesh.vertices, new_mesh.vertices)
         np.testing.assert_array_equal(old_mesh.faces, new_mesh.faces)
@@ -74,10 +74,10 @@ def main():
         destination = args.output / f"verify-{scene}"
         for run in range(2):
             start = time.perf_counter()
-            paths = pbf.build_scene_assets(scene, output_dir=destination, cache_dir=args.output / "verify-cache")
+            paths = PBF_preset.build_scene_assets(scene, output_dir=destination, cache_dir=args.output / "verify-cache")
             report["seconds"][f"{scene}-{run}"] = time.perf_counter() - start
         report["migration"][scene] = {str(path.relative_to(destination)): file_digest(path) ==
-            file_digest(pbf.OUTPUT / path.relative_to(destination)) for path in paths}
+            file_digest(PBF_preset.OUTPUT / path.relative_to(destination)) for path in paths}
         assert all(report["migration"][scene].values())
     generated = args.compare_rebuilt
     generated_static = args.compare_static
@@ -85,15 +85,15 @@ def main():
         for scene in ("static", "stairs-rigids"):
             destination = args.output / f"clean-{scene}"
             start = time.perf_counter()
-            pbf.build_scene_assets(scene, output_dir=destination,
+            PBF_preset.build_scene_assets(scene, output_dir=destination,
                                    cache_dir=args.output / "clean-cache", rebuild=True)
             report["seconds"][f"clean-{scene}"] = time.perf_counter() - start
         generated_static = args.output / "clean-static"
         generated = args.output / "clean-stairs-rigids"
     if generated_static:
-        report["regenerated_static"] = compare_generated(pbf.OUTPUT, generated_static, "static")
+        report["regenerated_static"] = compare_generated(PBF_preset.OUTPUT, generated_static, "static")
     if generated:
-        report["regenerated"] = compare_generated(pbf.OUTPUT, generated)
+        report["regenerated"] = compare_generated(PBF_preset.OUTPUT, generated)
     (args.output / "asset-verification.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2))
 
