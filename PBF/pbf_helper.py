@@ -102,18 +102,6 @@ def init_particles(
     offset = spacing * wp.vec3(float(x + 1), float(y + 1), float(z + 1))
     positions[tid] = block_start + offset
 
-@wp.kernel
-def by_cache_reordering(
-    pos: wp.array(dtype=wp.vec3),
-    pre_Pos: wp.array(dtype=wp.vec3),
-    pos_temp: wp.array(dtype=wp.vec3),
-    pPos_temp: wp.array(dtype=wp.vec3)
-):
-    id = wp.tid()
-    ori_index = wp.hash_grid_point_id(GRID_id, id)
-    pos_temp[id] = pos[ori_index]
-    pPos_temp[id] = pre_Pos[ori_index]
-
 
 def compute_hash_grid_dims(container_min, container_max, cell_width):
     """Use the reference's support padding and strictly larger powers of two."""
@@ -248,10 +236,18 @@ def init_device_buffers(sim):
         sim.neighborCapacity, 
     )
 
-    # Special Hash Grid
-    global GRID_id 
-    sim.grid = wp.HashGrid(*sim.hash_grid_dims)
-    GRID_id = wp.constant(wp.uint64(sim.grid.id))
+    # Spatial Hash
+    if __package__:
+        from .spatial_hash import SpatialHash
+    else:
+        from PBF.spatial_hash import SpatialHash
+    sim.spatial_hash = SpatialHash(
+        sim.hash_grid_dims,
+        sim.smoothing_length,
+        backend=getattr(sim, "grid_backend", None),
+        device=wp.get_device(),
+    )
+    sim.grid = sim.spatial_hash.grid
 
 
 def init_model(sim, builder=None):
@@ -282,34 +278,14 @@ def clear_work_buffers(sim):
 
 
 def buffer_reorder(sim, pos_in, pos_out):
-    wp.launch(
-        kernel=by_cache_reordering,
-        dim=sim.n,
-        inputs=[
-            pos_in,
-            sim.pre_Pos,
-        ],
-        outputs=[            
-            pos_out,
-            sim.temp_pPos,
-        ]
+    """Delegate particle cache reordering to `sim.spatial_hash`."""
+    sim.pre_Pos, sim.temp_pPos = sim.spatial_hash.reorder(
+        sim.pre_Pos, pos_in, pos_out, sim.temp_pPos
     )
-
-    sim.pre_Pos, sim.temp_pPos = sim.temp_pPos, sim.pre_Pos
 
 
 # //////////////////////////////////////////////////////////////////////////////
 # calculate function
-
-@wp.func_native("return query.cell_index - 1;")
-def sorted_index(query: wp.HashGridQuery) -> int:
-    """Read the sorted slot immediately after a successful hash_grid_query_next.
-
-    Warp 1.15 increments its internal cell_index when yielding the input point
-    index. Use the slot for particle state gathered in the same build's hash
-    order. Recheck this internal field when upgrading Warp.
-    """
-    ...
 
 
 @wp.func

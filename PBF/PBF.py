@@ -8,6 +8,7 @@ if __package__:
     from . import pbf_helper as fn
     from . import config_io
     from . import boundary_model as boundary
+    from .spatial_hash import cache_neighbors
 else:
     import sys
     from pathlib import Path
@@ -15,6 +16,7 @@ else:
     from PBF import pbf_helper as fn
     from PBF import config_io
     from PBF import boundary_model as boundary
+    from PBF.spatial_hash import cache_neighbors
 
 @wp.kernel
 def apply_predict(
@@ -33,28 +35,6 @@ def apply_predict(
     predicit = pos[tid] + dt * v_new
     prePos[tid] = predicit
 
-@wp.kernel
-def cache_neighbors(
-    pos: wp.array(dtype=wp.vec3),
-    NCache: fn.NeighborCache,
-):
-    i = wp.tid()
-    currPos = pos[i]
-    fluid_count = wp.int(0)
-    R2 = fn.Smoothing_Radius * fn.Smoothing_Radius
-    query = wp.hash_grid_query(fn.GRID_id, currPos, fn.Smoothing_Radius)
-    loop_index = int(0)
-
-    while wp.hash_grid_query_next(query, loop_index):
-        j = fn.sorted_index(query)
-        cap = NCache.CacheBuffer.shape[0]
-        if wp.length_sq(currPos - pos[j]) < R2:
-            if fluid_count < cap :
-                NCache.CacheBuffer[fluid_count, i] = j
-            fluid_count += 1
-
-    NCache.NeighborCount[i] = wp.min(fluid_count, cap)
-   
 @wp.kernel
 def volume_query(
     pre_Pos: wp.array[wp.vec3],
@@ -381,12 +361,13 @@ def update_velocity(
 class PBF(SolverBase):
     """One fixed configuration/instance per process; one step is one substep."""
 
-    def __init__(self, model, *, config, boundaries, verbose=False):
+    def __init__(self, model, *, config, boundaries, verbose=False, grid_backend=None):
         super().__init__(model)
         if model.requires_grad:
             raise ValueError("PBF does not support automatic differentiation")
         self.verbose = verbose
         self.config = config
+        self.grid_backend = grid_backend
         self.n = model.particle_count
         self.gravity = wp.vec3(*model.gravity.numpy()[-1])
 
@@ -430,14 +411,10 @@ class PBF(SolverBase):
                 )
             
                 # hash grid, reorder and cache neighbor
-                self.grid.build(self.pre_Pos, self.smoothing_length)
-                fn.buffer_reorder(self, state_in.particle_q, pos)
-                wp.launch(
-                    kernel=cache_neighbors,
-                    dim=self.n,
-                    inputs=[self.pre_Pos],
-                    outputs=[self.n_Cache]
+                self.pre_Pos, self.temp_pPos = self.spatial_hash.build_and_reorder(
+                    self.pre_Pos, state_in.particle_q, pos, self.temp_pPos, self.smoothing_length
                 )
+                self.spatial_hash.cache_neighbors(self.pre_Pos, self.n_Cache)
 
             with wp.ScopedTimer("Solver", active=self.verbose):
                 # iterations per substep

@@ -17,11 +17,11 @@ def add_boundary_forces(forces: wp.array(dtype=wp.spatial_vector),
 
 
 class SolverPBFMuJoCo(SolverBase):
-    def __init__(self, model, *, config, boundaries, verbose=False, feedback=True):
+    def __init__(self, model, *, config, boundaries, verbose=False, feedback=True, grid_backend=None):
         super().__init__(model)
         self.boundaries = boundaries
         self.feedback = feedback
-        self.fluid = PBF(model, config=config, boundaries=boundaries, verbose=verbose)
+        self.fluid = PBF(model, config=config, boundaries=boundaries, verbose=verbose, grid_backend=grid_backend)
         self.rigid = SolverMuJoCo(model, use_mujoco_cpu=False,
             use_mujoco_contacts=True, update_data_interval=1, enable_sleeping=False,
             nconmax=2048, njmax=8192)

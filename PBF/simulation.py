@@ -5,12 +5,13 @@ from . import pbf_helper as fn
 
 
 class Simulation:
-    def __init__(self, stage_path=None, verbose=False, config=None, scene="static", feedback=True, *, rigids=None):
+    def __init__(self, stage_path=None, verbose=False, config=None, scene="static", feedback=True, *, rigids=None, grid_backend=None):
         from .scene import resolve_rigids
 
         self.config = config if config is not None else fn.PBFConfig()
         self.verbose = verbose
         self.scene = scene
+        self.grid_backend = grid_backend
         self.rigids = resolve_rigids(scene, rigids)
         fn.init_scene_parameters(self)
         self._init_scene()
@@ -44,11 +45,13 @@ class Simulation:
         if self.is_coupled:
             from .coupling import SolverPBFMuJoCo
             self.solver = SolverPBFMuJoCo(self.model, config=self.config,
-                boundaries=self.BoundarySys, verbose=self.verbose, feedback=feedback)
+                boundaries=self.BoundarySys, verbose=self.verbose, feedback=feedback,
+                grid_backend=self.grid_backend)
             self.fluid_solver = self.solver.fluid
         else:
             self.solver = self.fluid_solver = PBF(self.model, config=self.config,
-                boundaries=self.BoundarySys, verbose=self.verbose)
+                boundaries=self.BoundarySys, verbose=self.verbose,
+                grid_backend=self.grid_backend)
 
     def _init_state(self):
         """Initialize particles after solver constants, then create stable States."""
@@ -141,7 +144,7 @@ class Simulation:
             if self.is_coupled:
                 from . import coupling
                 wp.load_module(module=coupling.__name__, device=self.model.device)
-            solver.grid.reserve(self.n)
+            solver.spatial_hash.warmup(self.model.device, self.n)
             try:
                 for start_index in (0, 1):
                     for start in (prediction, prediction[::-1]):
