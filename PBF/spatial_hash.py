@@ -32,7 +32,9 @@ wp.set_module_options({"enable_backward": False})
 #   "func_native_single" - Path 2: @wp.func_native CUDA (single-thread DLB)
 #   "tile_dlb"           - Path 3: Pure Warp DSL Tile DLB
 #   "builtin_scan"       - Path 4: Pure Warp DSL + wp.utils.array_scan (CUB DLB)
-SPATIAL_HASH_BACKEND = "warp"
+
+#SPATIAL_HASH_BACKEND = "warp"
+SPATIAL_HASH_BACKEND = "builtin_scan"
 
 NATIVE_ABI_BACKENDS = ("warp", "cuda_dll_warp", "cuda_dll_single")
 CUSTOM_GRID_BACKENDS = ("func_native_warp", "func_native_single", "tile_dlb", "builtin_scan")
